@@ -11,6 +11,9 @@ import { iife } from "@/util/iife"
 import { defer } from "@/util/defer"
 import { Config } from "../config/config"
 import { PermissionNext } from "@/permission/next"
+import { abortAfterAny } from "@/util/abort"
+
+const SUBAGENT_TIMEOUT_MS = 10 * 60 * 1000 // 10 minutes
 
 const parameters = z.object({
   description: z.string().describe("A short (3-5 words) description of the task"),
@@ -119,11 +122,16 @@ export const TaskTool = Tool.define("task", async (ctx) => {
 
       const messageID = MessageID.ascending()
 
+      const timeout = abortAfterAny(SUBAGENT_TIMEOUT_MS, ctx.abort)
+
       function cancel() {
         SessionPrompt.cancel(session.id)
       }
-      ctx.abort.addEventListener("abort", cancel)
-      using _ = defer(() => ctx.abort.removeEventListener("abort", cancel))
+      timeout.signal.addEventListener("abort", cancel)
+      using _ = defer(() => {
+        timeout.signal.removeEventListener("abort", cancel)
+        timeout.clearTimeout()
+      })
       const promptParts = await SessionPrompt.resolvePromptParts(params.prompt)
 
       const result = await SessionPrompt.prompt({

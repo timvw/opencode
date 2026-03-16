@@ -19,6 +19,7 @@ import type { SessionID, MessageID } from "./schema"
 
 export namespace SessionProcessor {
   const DOOM_LOOP_THRESHOLD = 3
+  const MAX_RETRY_ATTEMPTS = 10
   const log = Log.create({ service: "session.processor" })
 
   export type Info = Awaited<ReturnType<typeof create>>
@@ -365,7 +366,7 @@ export namespace SessionProcessor {
               })
             } else {
               const retry = SessionRetry.retryable(error)
-              if (retry !== undefined) {
+              if (retry !== undefined && attempt < MAX_RETRY_ATTEMPTS) {
                 attempt++
                 const delay = SessionRetry.delay(attempt, error.name === "APIError" ? error : undefined)
                 SessionStatus.set(input.sessionID, {
@@ -377,12 +378,22 @@ export namespace SessionProcessor {
                 await SessionRetry.sleep(delay, input.abort).catch(() => {})
                 continue
               }
-              input.assistantMessage.error = error
-              Bus.publish(Session.Event.Error, {
-                sessionID: input.assistantMessage.sessionID,
-                error: input.assistantMessage.error,
-              })
-              SessionStatus.set(input.sessionID, { type: "idle" })
+              if (retry !== undefined && error.data?.message === "SSE read timed out") {
+                // SSE chunk timeouts: reset attempt counter and auto-continue
+                // instead of stopping, so the model gets re-invoked
+                log.error("max SSE timeout retries exceeded, auto-continuing", { attempt, message: retry })
+                attempt = 0
+              } else {
+                if (retry !== undefined) {
+                  log.error("max retries exceeded", { attempt, message: retry })
+                }
+                input.assistantMessage.error = error
+                Bus.publish(Session.Event.Error, {
+                  sessionID: input.assistantMessage.sessionID,
+                  error: input.assistantMessage.error,
+                })
+                SessionStatus.set(input.sessionID, { type: "idle" })
+              }
             }
           }
           if (snapshot) {
